@@ -93,7 +93,27 @@ fn map_node(node: &mut Node, map: &impl Fn(&str) -> String) {
 }
 
 impl Document {
+    /// Compare the local projection without allocating or cloning pane trees.
+    pub(crate) fn matches_local(&self, model: &Model) -> bool {
+        let mut spaces = model.spaces.iter().filter(|s| s.machine.is_none());
+        self.spaces.iter().all(|saved| {
+            let Some(current) = spaces.next() else { return false };
+            saved.id == current.id
+                && saved.name == current.name
+                && saved.folder == current.folder
+                && saved.rest == current.rest
+                && saved.tabs.len() == current.tabs.len()
+                && saved.tabs.iter().zip(&current.tabs).all(|(saved, current)| {
+                    saved.id == current.id
+                        && saved.name == current.name
+                        && saved.root == current.root
+                        && saved.rest == current.rest
+                })
+        }) && spaces.next().is_none()
+    }
+
     pub fn capture(model: &Model, machine: Option<&str>) -> Self {
+        crate::bench::count(&crate::bench::DOCUMENT_CAPTURES);
         let map = |s: &str| local(s, machine).to_owned();
         Self {
             spaces: model
@@ -109,7 +129,9 @@ impl Document {
                         .iter()
                         .map(|t| {
                             let mut root = t.root.clone();
-                            map_node(&mut root, &map);
+                            if machine.is_some() {
+                                map_node(&mut root, &map);
+                            }
                             SharedTab { id: map(&t.id), name: t.name.clone(), root, rest: t.rest.clone() }
                         })
                         .collect(),
@@ -240,6 +262,7 @@ mod tests {
         let before = Document::capture(&m, None);
         assert!(m.toggle_zoom("p"));
         m.settle("t", 12);
+        assert!(before.matches_local(&m));
         assert_eq!(before, Document::capture(&m, None));
         let view = View::capture(&m);
         let mut other = Model::default();
@@ -248,6 +271,20 @@ mod tests {
         view.apply(&mut other);
         assert_eq!(other.tab("t").unwrap().zoomed.as_deref(), Some("p"));
         assert_eq!(other.tab("t").unwrap().settled, Some(12));
+    }
+    #[test]
+    fn local_match_ignores_remote_spaces_but_detects_shared_changes() {
+        let mut m = model();
+        let before = Document::capture(&m, None);
+        before.replace(&mut m, Some("remote"));
+        assert!(before.matches_local(&m));
+        m.split("p", Axis::Row, "p2", "t2");
+        assert!(!before.matches_local(&m));
+        let after_split = Document::capture(&m, None);
+        m.tab_mut("t").unwrap().rest.insert("future".into(), true.into());
+        assert!(!after_split.matches_local(&m));
+        m.spaces.retain(|s| s.machine.is_some());
+        assert!(!before.matches_local(&m));
     }
     #[test]
     fn a_single_pane_does_not_restore_zoom() {

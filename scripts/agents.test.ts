@@ -175,6 +175,32 @@ for (const sort of ["priority", "grouped"]) test(`${sort} render reads panes onc
   expect(orders[1]).toEqual(orders[0]);
 });
 
+for (const sort of ["priority", "grouped"]) test(`${sort}: an omp session name precedes its live folder`, () => {
+  const program = { name: "omp", key: "omp", agent: true };
+  const a = { address: "t1", pane: "p1", tab: "tab", tab_index: 1, space: "s1", space_name: "Renamed space", program, status: "idle", seq: 1 };
+  const pane = { pane: a.pane, tab: a.tab, terminal: a.address, program, title: "π > Fix login", cwd: "/srv/worktree" };
+  const { agents } = harness([], {
+    agents: () => [a], terminals: () => [], panes: () => [pane], focused: () => null,
+    spaces: () => [{ id: a.space, folder: "/srv/project", tabs: [{ id: a.tab, name: "1", named: false }] }],
+    layout: () => ({ id: "sidebar", size: { px: 268 } }), shared: () => sort,
+    theme: () => ({}), setAgentOrder() {},
+    div: element, v_flex: element, h_flex: element, svg: element, image: element,
+  });
+  type Node = { id: string; children: (Node | string)[] };
+  function find(node: Node | string): Node | undefined {
+    if (typeof node === "string") return undefined;
+    return node.id === "ag-t1" ? node : node.children.map(find).find(Boolean);
+  }
+  const labels = () => {
+    const column = find(agents.render({}).node)?.children[0];
+    if (!column || typeof column === "string") throw new Error("Missing agent label column");
+    return column.children.map(textOf);
+  };
+  expect(labels()).toEqual(["Fix login", "/srv/worktree"]);
+  pane.title = "π worktree"; // omp uses the directory basename before the session has a name
+  expect(labels()).toEqual(["Untitled session · Tab 1", "/srv/worktree"]);
+});
+
 for (const sort of ["priority", "grouped"]) for (const named of [false, true]) test(`${sort}: agents sharing a ${named ? "named" : "numbered"} tab keep their own titles`, () => {
   const program = { name: "Claude", key: "claude", agent: true };
   let list = ["Alpha task", "Beta task", "Solo task"].map((title, i) => ({
@@ -240,9 +266,9 @@ function keptRender(sort: string, { width = 268, kept = [{ address: "t3", parent
 for (const sort of ["priority", "grouped"]) test(`${sort}: a kept sub-agent shows once, under its parent, and its row focuses its pane`, () => {
   const { ids, clicks, writes, texts, order } = keptRender(sort);
   expect(texts.get("ag-t1")).toContain("Project");
-  expect(texts.get("ag-t1")).not.toContain("t1");
-  expect(texts.get("sub-t3")).toContain("Claude");
-  expect(texts.get("sub-t3")).not.toContain("Project");
+  expect(texts.get("ag-t1")).toContain("Task t1");
+  expect(texts.get("sub-t3")).toContain("Task t3");
+  expect(texts.get("sub-t3")).toContain("Project");
   expect(ids).toContain("ag-t1");
   expect(ids).toContain("sub-t3");
   expect(ids).not.toContain("ag-t3");

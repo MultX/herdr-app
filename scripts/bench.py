@@ -9,9 +9,9 @@ on PATH and the Python running this script. Every scenario set uses only Python
 fixture programs. The window must stay
 visible while it runs (hidden windows aren't drawn, which flatters the
 numbers). Per scenario: CPU % of the app, the core and its holder
-(averaged over the run, 100 = one core), and draws per second (window
-renders, terminal renders, terminal grid paints). --sample also takes a
-macOS `sample` profile per scenario into the bench folder.
+(averaged over the run, 100 = one core), draws per second (window renders,
+terminal renders, terminal grid paints), and layout document copies per second.
+--sample also takes a macOS `sample` profile per scenario into the bench folder.
 """
 
 import argparse
@@ -252,9 +252,14 @@ def frames_since(offset):
     with open(f"{ROOT}/frames.jsonl") as f:
         lines = f.readlines()[offset:]
     rows = [json.loads(l) for l in lines if l.strip()]
-    n = max(len(rows), 1)
+    seconds = sum(r.get("sample_ms", 1000) for r in rows) / 1000 or 1
     totals = {k: sum(r.get(k, 0) for r in rows) for k in ("window", "terminal", "grid", "rows", "window_ms", "frame_ms", "scripts", "script_ms", "materialize", "materialize_ms")}
-    result = {k: round(v / n, 1) for k, v in totals.items()}
+    result = {k: round(v / seconds, 1) for k, v in totals.items()}
+    captures = [r for r in rows if "document_captures" in r]
+    capture_seconds = sum(r.get("sample_ms", 1000) for r in captures) / 1000
+    result["document_captures"] = (
+        round(sum(r["document_captures"] for r in captures) / capture_seconds, 1) if capture_seconds else None
+    )
     result["render_to_paint_ms"] = round(totals["frame_ms"] / totals["window"], 3) if totals["window"] else None
     return result
 
@@ -310,6 +315,8 @@ def measure(name, app, seconds, sample):
         print(f"{name:16} {row['minstr']:7.1f} Minstr/s {row['mw']:6.1f} mW {row['wakeups']:6.1f} wakeups/s  (app+core+holder)  "
               f"app: user {row['app_user_ms']} ms/s, kernel {row['app_system_ms']} ms/s", flush=True)
     print(f"{name:16} window {row['window_end']} render-to-paint elapsed {row['render_to_paint_ms']} ms/draw", flush=True)
+    if row["document_captures"] is not None:
+        print(f"{name:16} layout document copies {row['document_captures']:5.1f}/s", flush=True)
     print(f"{name:16} app {row['app_cpu']:5.1f}%  core {row['core_cpu']:5.1f}%  holder {row['holder_cpu']:5.1f}%  "
           f"draws/s window {row['window']:5.1f} terminal {row['terminal']:5.1f} grid {row['grid']:5.1f} rows {row['rows']:6.1f}  "
           f"render {row['window_ms']:5.1f} frame {row['frame_ms']:5.1f} ms/s  "

@@ -42,12 +42,16 @@ function leadPanes(all) {
   return leads;
 }
 
-function title(tab, l) {
+function title(tab, l, folder) {
   const prog = l?.program?.name;
-  const live = clean(l?.title);
-  // clean() would strip a path's leading ~ or /: test the title with only its status glyph gone.
-  const path = /^[~/]|^[A-Za-z]:\\/.test((l?.title ?? "").replace(/^[^\p{L}\p{N}~/]+/u, ""));
-  const telling = live && live !== (l?.terminal ?? l?.address) && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
+  const raw = l?.app === "omp" || l?.program?.key === "omp"
+    ? (l?.title ?? "").replace(/^π(?=[ :>!]|$)\s*(?:[:>!]\s*)?/u, "")
+    : l?.title ?? "";
+  const live = clean(raw);
+  // Check the raw path before clean() strips its leading slash or tilde.
+  const path = /^(?:[~/]|[A-Za-z]:\\)/.test(raw.replace(/^[^\p{L}\p{N}~/]+/u, ""));
+  const base = folder?.replace(/[\\/]+$/, "").split(/[\\/]/).at(-1);
+  const telling = live && live !== base && live !== (l?.terminal ?? l?.address) && live !== prog && !path && !live.includes("@") && live.toLowerCase() !== l?.program?.key;
   return (tab.name === prog || !tab.named) && telling ? live : tab.name;
 }
 const RANK = { blocked: 4, done: 3, working: 2, idle: 1 };
@@ -182,17 +186,20 @@ export default class Agents extends View {
     });
   }
 
-  subRow(t, s, shown, compact) {
+  subRow(t, s, shown, compact, labels) {
     const k = s.t;
     const st = kidStatus(k, this.listed);
     const pic = icon(k.program, 14, t.foreground);
     const on = k.address === shown;
+    const entry = labels.get(k.address);
+    const folder = k.cwd || entry?.folder;
+    const name = entry?.name || k.name || k.template || k.program?.name || k.address;
     return h_flex()
       .id(`sub-${k.address}`)
       .pl(39)
       .pr(8)
       .rounded(8)
-      .h(26)
+      .h(folder ? 38 : 26)
       .flex_none()
       .gap(0)
       .items_center()
@@ -200,18 +207,20 @@ export default class Agents extends View {
       .when(on, (el) => el.bg(t.raised))
       .hover((s) => s.bg(t.hover))
       .on_click(() => (this.listed.has(k.address) ? run("pane.focus", { terminal: k.address }) : this.peek(k.address)))
-      .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(17).mr(4).flex_none()
+      .children(s.lines.map(l => div().self_start().mt(-4).w(9).h(folder ? 23 : 17).mr(4).flex_none()
         .when(Boolean(l), el => el.border_l(1.5).border_color(t.input))
         .when(l === "└" || l === "├", el => el.border_b(1.5).rounded_bl(6))))
       .when(Boolean(pic), el => el.child(div().mr(8).child(pic)))
-      .child(div().flex_1().truncate().text_color(on ? t.foreground : t.muted).child(k.name || k.template || k.program?.name || k.address))
+      .child(v_flex().flex_1().min_w(0)
+        .child(div().truncate().text_color(on ? t.foreground : t.muted).child(name))
+        .when(Boolean(folder), el => el.child(div().truncate().text_size(10.5).text_color(t.dim).tooltip(folder).child(folder))))
       .child(this.status(t, { status: st }, compact));
   }
 
   // compact: a ! for blocked where a header already says "Needs you".
   status(t, a, compact = false) {
     const color = t[a.status] ?? t.dim;
-    if (a.status === "working") return svg("mods/workspace-chrome/spinner.svg").size(12).mx(1).flex_none().text_color(t.working).spin(900);
+    if (a.status === "working") return div().size(7).mx(3).flex_none().rounded(4).bg(t.working).tooltip("Working");
     if (a.status === "blocked" && compact) return div().size(14).flex_none().rounded(4).bg(t.blocked + "26").text_size(10.5).font_bold().text_color(t.blocked).flex().items_center().justify_center().child("!");
     if (a.status === "blocked") return div().flex_none().px(6).h(18).rounded(5).bg(t.blocked + "26").text_size(10.5).font_semibold().text_color(t.blocked).flex().items_center().child("Needs you");
     // Idle: a ring; done: a dot.
@@ -224,7 +233,8 @@ export default class Agents extends View {
     if (props()?.sortMenu) return this.sortMenu(t);
     const collapsed = narrow();
     const sort = sortOf();
-    let list = agents();
+    const current = agents();
+    let list = current;
     this.listed = new Map(list.map((a) => [a.address, a.status]));
     const all = terminals();
     this.migratePins(all);
@@ -236,7 +246,7 @@ export default class Agents extends View {
     const nested = new Set(collapsed ? [] : list.flatMap((a) => this.tree(all, a.address).map((s) => s.t.address)));
     list = list.filter((a) => a.pinned || !nested.has(a.address));
     const tabCounts = new Map();
-    for (const a of list) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
+    for (const a of current) tabCounts.set(a.tab, (tabCounts.get(a.tab) ?? 0) + 1);
     const byPriority = sort.id === "priority";
     // A helper's done is its own row's news: it doesn't pull a working parent out of Working.
     const kidRank = (k) => { const s = kidStatus(k, this.listed); return RANK[s === "done" ? "idle" : s] ?? 0; };
@@ -252,7 +262,7 @@ export default class Agents extends View {
       const subs = collapsed ? [] : this.tree(all, a.address);
       const r = row(a, i, subs);
       if (this.folded.has(a.address)) return [r];
-      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority))];
+      return [r, ...subs.map((s) => this.subRow(t, s, shown, byPriority, labels))];
     };
 
     // The fold chevron; folded, the count too, colored by the most urgent one.
@@ -281,28 +291,30 @@ export default class Agents extends View {
         .when(!open, (el) => el.child(String(subs.length)));
     };
 
-    // A row reads "space \u00b7 detail": the detail is a tab someone named or the
-    // agent's own title, never an automatic tab number unless two rows would
-    // otherwise read the same.
-    // Read the pane snapshot once: every host read copies the whole list into JS.
-    const leads = leadPanes(panes());
-    const tabs = new Map(spaces().flatMap(s => s.tabs).map(tab => [tab.id, tab]));
-    const labels = new Map(list.map(a => {
-      const tab = tabs.get(a.tab);
-      const many = tabCounts.get(a.tab) > 1;
-      return [a.address, tab ? title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab)) : (a.title || a.program?.name || "")];
-    }));
-    const label = (a) => labels.get(a.address);
-    const detail = new Map(list.map(a => [a.address, /^\d+$/.test(label(a)) ? null : label(a)]));
-    const seen = {};
-    for (const a of list) { const k = `${a.space_name}\u0000${detail.get(a.address) ?? ""}`; seen[k] = (seen[k] ?? 0) + 1; }
-    for (const a of list) {
-      if (detail.get(a.address) == null && seen[`${a.space_name}\u0000`] > 1) detail.set(a.address, label(a));
+    // The same snapshot supplies each pane's live folder and its terminal title.
+    const allPanes = panes();
+    const leads = leadPanes(allPanes);
+    const byPane = new Map(allPanes.map(p => [p.pane, p]));
+    const folders = new Map();
+    const tabs = new Map();
+    for (const s of spaces()) {
+      folders.set(s.id, s.folder);
+      for (const tab of s.tabs) tabs.set(tab.id, tab);
     }
+    const labels = new Map(current.map(a => {
+      const tab = tabs.get(a.tab) ?? { name: a.tab_name ?? "", named: false };
+      const pane = byPane.get(a.pane);
+      const many = tabCounts.get(a.tab) > 1;
+      const folder = pane?.cwd || folders.get(a.space) || a.space_name;
+      const label = title(many ? { ...tab, named: false } : tab, many ? a : leads.get(a.tab) ?? a, folder);
+      const number = a.tab_index || (/^\d+$/.test(tab.name) ? tab.name : null);
+      const name = a.pane_name || (label && (tab.named || !/^\d+$/.test(label)) ? label : number ? `Untitled session · Tab ${number}` : "Untitled session");
+      return [a.address, { name, folder }];
+    }));
 
     const row = (a, i, subs = []) => {
       const pic = icon(a.program, 16, t.foreground);
-      const more = detail.get(a.address);
+      const { name, folder } = labels.get(a.address);
       // An agent on another machine (`vps/t7`) says which.
       const machine = a.address.includes("/") ? a.address.split("/")[0] : null;
       if (collapsed) {
@@ -341,14 +353,10 @@ export default class Agents extends View {
           cx.notify();
         })
         .child(svg(`mods/workspace-chrome/${isPinned ? "pin-off" : "pin"}.svg`).size(13));
-      // Under a space header the space goes without saying; an automatic tab number says nothing.
-      // Without a space header above (priority, pinned) the row names its space.
-      const full = byPriority || isPinned;
-      const name = full ? a.space_name || label(a) : more ?? (/^\d+$/.test(label(a)) ? a.program?.name || label(a) : label(a));
       return h_flex()
         .id(`ag-${a.address}`)
         .px(8)
-        .h(30)
+        .h(42)
         .flex_none()
         .rounded(8)
         .items_center()
@@ -368,9 +376,9 @@ export default class Agents extends View {
             this.folded.has(a.address) ? this.folded.delete(a.address) : this.folded.add(a.address);
             cx.notify();
           })).child(pic)))
-        .child(h_flex().flex_1().min_w(0).gap(5).items_center()
-          .child(div().min_w(0).max_w(full && more ? 120 : 200).truncate().text_color(idle ? t.muted : t.foreground).child(name))
-          .when(full && Boolean(more), el => el.child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(`\u00b7 ${more}`))))
+        .child(v_flex().flex_1().min_w(0)
+          .child(div().truncate().text_color(idle ? t.muted : t.foreground).tooltip(name).child(name))
+          .when(Boolean(folder), el => el.child(div().truncate().text_size(10.5).text_color(t.dim).tooltip(folder).child(folder))))
         .when(Boolean(machine), el => el.child(div().text_size(10).text_color(t.dim).child(machine)))
         .when(subs.length > 0, el => el.child(fold(a, subs)))
         .when(this.hovered === a.address, el => el.child(pin))

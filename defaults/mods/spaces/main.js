@@ -103,18 +103,29 @@ export default class Spaces extends View {
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
     this.refreshMachines(cx);
-    cx.timer.every(15000, cx => this.refreshMachines(cx));
-    // Refresh only when the refs could have changed (see `due`).
-    cx.timer.every(250, (cx) => this.checkNew(cx));
+    cx.timer.every(15000, cx => {
+      this.refreshMachines(cx);
+      this.checkNew(cx);
+    });
   }
 
-  checkNew(cx) {
-    const now = Date.now();
-    const sp = spaces();
-    for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
-    const due = this.due(now, sp, panes());
+  checkNew(cx, sp = spaces(), ps = panes()) {
+    const due = this.due(Date.now(), sp, ps);
     if (due.size) this.refreshGit(due, cx);
-    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now)) cx.notify();
+  }
+
+  scheduleFollowup(cx, sp) {
+    let at = Infinity;
+    for (const s of sp) if (!this.shown.has(s.id)) at = Math.min(at, this.born[s.id] + 1501);
+    if (this.ordering && this.orderingDue(Infinity)) at = Math.min(at, this.ordering.at + 1000);
+    if (this.followupAt === at) return;
+    this.followup?.cancel();
+    this.followupAt = at;
+    this.followup = Number.isFinite(at) ? cx.timer.after(Math.max(1, at - Date.now()), cx => {
+      this.followup = null;
+      this.followupAt = undefined;
+      cx.notify();
+    }) : null;
   }
 
   // Places whose git could have changed: new ones (a new space, a cd), where a
@@ -135,7 +146,7 @@ export default class Spaces extends View {
       this.watching.delete(repo);
       pending.cancel();
     }
-    const due = new Set([...keys].filter((k) => !(k in this.git)));
+    const due = new Set([...keys].filter(k => !(k in this.git) && !(k in this.checked)));
     for (const [id, k] of Object.entries(at)) if (this.at[id] && this.at[id] !== k && keys.has(k)) due.add(k);
     this.at = at;
     const spaceOf = {};
@@ -152,7 +163,7 @@ export default class Spaces extends View {
       if (ready && this.ready[m.name] === false) for (const k of keys) if (JSON.parse(k)[0] === m.name) due.add(k);
       this.ready[m.name] = ready;
     }
-    if (window().active) {
+    if (window()?.active) {
       for (const k of keys) {
         const asks = this.git[k] || this.unsure.has(k);
         if (asks && !this.folded.has(JSON.parse(k)[0]) && now - (this.checked[k] ?? 0) > FALLBACK) due.add(k);
@@ -169,8 +180,14 @@ export default class Spaces extends View {
 
   refreshMachines(cx) {
     cx.spawn(async cx => {
-      try { const r = await hc(["machine", "ls", "--json"]); if (r.code === 0) this.machines = (JSON.parse(r.stdout).machines ?? []).filter((m) => !m.temporary); } catch {}
-      cx.notify();
+      try {
+        const r = await hc(["machine", "ls", "--json"]);
+        if (r.code !== 0) return;
+        const listed = (JSON.parse(r.stdout).machines ?? []).filter(m => !m.temporary);
+        if (JSON.stringify(listed) === JSON.stringify(this.machines)) return;
+        this.machines = listed;
+        cx.notify();
+      } catch {}
     });
   }
 
@@ -229,10 +246,13 @@ export default class Spaces extends View {
     cx.spawn(async (cx) => {
       while (this.pending.size) {
         const keys = [...this.pending];
-        this.pending.clear();
         let next = 0;
         await Promise.all(Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
-          while (next < keys.length) await this.check(keys[next++], cx);
+          while (next < keys.length) {
+            const key = keys[next++];
+            this.pending.delete(key);
+            await this.check(key, cx);
+          }
         }));
       }
       this.refreshing = false;
@@ -311,8 +331,7 @@ export default class Spaces extends View {
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
-  ordered() {
-    const sp = spaces(), ps = panes();
+  ordered(sp = spaces(), ps = panes()) {
     const ready = (w) => this.shown.has(w.id) || where(w, ps) in this.git || Date.now() - (this.born[w.id] ??= Date.now()) > 1500;
     for (const w of sp) if (!this.shown.has(w.id) && ready(w)) this.shown.add(w.id);
     const list = sp.map((w, i) => ({ w, i, g: this.git[where(w, ps)] ?? null }));
@@ -351,8 +370,8 @@ export default class Spaces extends View {
   }
 
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed) {
-    const rows = this.ordered();
+  grouped(t, collapsed, sp = spaces(), ps = panes()) {
+    const rows = this.ordered(sp, ps);
     const draw = (r) => (collapsed ? this.compact(r, t) : this.row(r, t));
     // Where the active space's row lands among the children this returns: the list scrolls by its direct
     // children, and machine headers, login notes and loading rows count too.
@@ -362,7 +381,7 @@ export default class Spaces extends View {
     const loading = m => {
       const layout = machines().find(k => k.name === m)?.layout;
       return layout === "loading" || (!layout && this.machines.some(k => k.name === m && k.state === "connected"))
-        || spaces().some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
+        || sp.some(s => (s.machine ?? null) === m && !this.shown.has(s.id));
     };
     const loadingRow = m => h_flex().id(`machine-loading-${m ?? "local"}`).h(28).flex_none().px(collapsed ? 0 : 8).items_center().when(collapsed, el => el.justify_center()).text_size(12).text_color(t.dim).child(collapsed ? "…" : "Loading…");
     if (!remote.length) {
@@ -535,11 +554,13 @@ export default class Spaces extends View {
       .child(div().absolute().right(5).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
-  render() {
+  render(cx) {
     const t = theme();
     const collapsed = narrow();
     const palette = ["ansi6", "ansi3", "ansi4", "ansi5", "ansi2", "ansi1"];
     const sp = spaces();
+    const ps = panes();
+    this.checkNew(cx, sp, ps);
     const ids = new Set(sp.map(p => p.id));
     const kept = Object.fromEntries(Object.entries(shared("space.colors") ?? {}).filter(([id]) => ids.has(id)));
     let changed = Object.keys(kept).length !== Object.keys(shared("space.colors") ?? {}).length;
@@ -550,7 +571,8 @@ export default class Spaces extends View {
       changed = true;
     }
     if (changed) setShared("space.colors", kept);
-    const list = this.grouped(t, collapsed);
+    const list = this.grouped(t, collapsed, sp, ps);
+    this.scheduleFollowup(cx, sp);
     // Bring the active space into view when it, or its place in the list, changes; a row already in view stays put.
     const active = sp.find(p => p.active)?.id;
     if (active !== this.revealed || this.activeAt !== this.revealedAt) {

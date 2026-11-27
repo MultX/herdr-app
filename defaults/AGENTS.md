@@ -866,6 +866,9 @@ What's about the user, never a look:
   terminal content, names of files, folders, spaces or the person's own
   mods; nothing from herdr-core. `DO_NOT_TRACK=1` or `HERDR_TELEMETRY=0`
   turns it off for one run. A build from source never sends.
+  For local performance diagnosis on Linux/macOS, launch with
+  `HERDR_APP_BENCH=/path/to/perf.jsonl` to log app CPU and drawing counters.
+  This is separate from usage telemetry, off by default, and never uploaded.
 
 ## Programs: `programs.json`
 

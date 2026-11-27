@@ -1,5 +1,11 @@
 # Herdr changelog
 
+## [Unreleased]
+
+- Agents show the session name above its working folder. Working indicators in Agents, Tabs, and pane headers stay static instead of forcing animation frames.
+- Terminal output uses one frame timer per batch. Spaces reacts to changes instead of scanning its state four times a second; unchanged machine status no longer redraws the sidebar.
+- Idle windows no longer copy the local tab and pane layout every time they check for changes to save.
+
 ## [0.1.18] - 2026-11-24
 
 ### New

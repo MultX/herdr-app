@@ -2070,8 +2070,15 @@ impl AppWindow {
         for (machine, slot) in &mut self.documents {
             slot.dirty |= refresh;
             if !slot.ready() { continue; }
-            let doc = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()));
-            let write = (self.drag.is_none() && slot.available && slot.document.as_ref() != Some(&doc)).then_some(doc);
+            let write = if self.drag.is_some()
+                || !slot.available
+                || (machine.is_empty() && slot.document.as_ref().is_some_and(|doc| doc.matches_local(&self.model)))
+            {
+                None
+            } else {
+                let doc = crate::mirror::Document::capture(&self.model, (!machine.is_empty()).then_some(machine.as_str()));
+                (slot.document.as_ref() != Some(&doc)).then_some(doc)
+            };
             if write.is_none() && slot.available && !slot.dirty { continue; }
             let (tx, rx) = std::sync::mpsc::channel();
             slot.pending = Some(rx);

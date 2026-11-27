@@ -197,9 +197,14 @@ pub struct TerminalView {
     _reader: Option<Task<()>>,
 }
 
+struct OutputClock {
+    pending: Vec<WeakEntity<TerminalView>>,
+    timer: Option<Task<()>>,
+}
+
 thread_local! {
     /// Terminals with output waiting for the next tick of the output clock.
-    static OUTPUT_CLOCK: RefCell<Vec<WeakEntity<TerminalView>>> = const { RefCell::new(Vec::new()) };
+    static OUTPUT_CLOCK: RefCell<OutputClock> = const { RefCell::new(OutputClock { pending: Vec::new(), timer: None }) };
 }
 
 /// The window's frame number, counted where the window renders.
@@ -210,7 +215,19 @@ pub fn next_frame() {
 }
 
 pub fn flush_output_clock(cx: &mut gpui::App) {
-    for view in OUTPUT_CLOCK.with(|c| std::mem::take(&mut *c.borrow_mut())) {
+    finish_output_clock(cx, false);
+}
+
+fn finish_output_clock(cx: &mut gpui::App, timer_fired: bool) {
+    let pending = OUTPUT_CLOCK.with(|clock| {
+        let mut clock = clock.borrow_mut();
+        if let Some(timer) = clock.timer.take() && timer_fired {
+            // The callback is running: release its handle without cancelling it.
+            timer.detach();
+        }
+        std::mem::take(&mut clock.pending)
+    });
+    for view in pending {
         let _ = view.update(cx, |_, cx| cx.notify());
     }
 }
@@ -643,17 +660,17 @@ impl TerminalView {
         let me = cx.entity().downgrade();
         let start = OUTPUT_CLOCK.with(|c| {
             let mut c = c.borrow_mut();
-            if !c.iter().any(|w| w.entity_id() == me.entity_id()) {
-                c.push(me);
+            if !c.pending.iter().any(|w| w.entity_id() == me.entity_id()) {
+                c.pending.push(me);
             }
-            c.len() == 1
+            c.timer.is_none()
         });
         if start {
-            cx.spawn(async |_, cx| {
+            let timer = cx.spawn(async |_, cx| {
                 cx.background_executor().timer(Duration::from_millis(33)).await;
-                cx.update(flush_output_clock);
-            })
-            .detach();
+                cx.update(|cx| finish_output_clock(cx, true));
+            });
+            OUTPUT_CLOCK.with(|clock| clock.borrow_mut().timer = Some(timer));
         }
     }
 
@@ -5126,5 +5143,45 @@ mod tests {
         cx.executor().advance_clock(Duration::from_millis(33));
         cx.run_until_parked();
         assert_eq!(notifies.get(), 1, "subsequent 33ms tick must not emit a duplicate notification");
+    }
+
+    #[gpui::test]
+    fn repeated_output_does_not_flush_the_next_batch_early(cx: &mut gpui::TestAppContext) {
+        use gpui::*;
+        use std::cell::Cell;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        let terminal = cx.new(|cx| super::TerminalView::attach(crate::hc::offline(), "t1".into(), (40, 5), cx));
+        let notifies = Rc::new(Cell::new(0usize));
+        let _sub = cx.update(|cx| {
+            let notifies = notifies.clone();
+            cx.observe(&terminal, move |_, _| notifies.set(notifies.get() + 1))
+        });
+        cx.run_until_parked();
+        notifies.set(0);
+
+        fn output(cx: &mut TestAppContext, terminal: &Entity<super::TerminalView>, byte: u8) {
+            terminal.update(cx, |terminal, cx| {
+                terminal.mark_shown();
+                assert!(terminal.ingest([crate::hc::Stream::Data(vec![byte])], cx));
+            });
+            cx.run_until_parked();
+        }
+
+        output(cx, &terminal, b'a');
+        cx.executor().advance_clock(Duration::from_millis(10));
+        output(cx, &terminal, b'b');
+        cx.executor().advance_clock(Duration::from_millis(23));
+        cx.run_until_parked();
+        assert_eq!(notifies.get(), 1);
+
+        output(cx, &terminal, b'c');
+        cx.executor().advance_clock(Duration::from_millis(10));
+        cx.run_until_parked();
+        assert_eq!(notifies.get(), 1, "there is no stale timer from the first batch");
+        cx.executor().advance_clock(Duration::from_millis(23));
+        cx.run_until_parked();
+        assert_eq!(notifies.get(), 2);
     }
 }

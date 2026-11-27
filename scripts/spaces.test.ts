@@ -47,9 +47,36 @@ function harness(replies: unknown[] = [], storage = new Map<string, string>(), s
   view.reconnecting = {};
   view.folded = new Set(["cloud"]);
   view.refreshMachines = () => {};
-  const cx = { timer: { every() {} }, notify() {}, spawn(fn: (cx: unknown) => Promise<unknown>) { tasks.push(fn(cx)); } };
-  return { view, calls, tasks, cx, storage, moves, handlers, snapshot, availability, env, tracked, labels };
+  const timers: { ms: number; tick: () => void; cancelled: boolean }[] = [];
+  const cx = {
+    timer: {
+      every() {},
+      after(ms: number, fn: (cx: { notify(): void }) => void) {
+        const timer = { ms, tick: () => fn(cx), cancelled: false };
+        timers.push(timer);
+        return { cancel() { timer.cancelled = true; } };
+      },
+    },
+    notify() {},
+    spawn(fn: (cx: unknown) => Promise<unknown>) { tasks.push(fn(cx)); },
+  };
+  return { view, calls, tasks, cx, storage, moves, handlers, snapshot, availability, env, tracked, labels, timers };
 }
+
+test("machine polling redraws only when the machine list changes", async () => {
+  const response = (state: string) => ({ code: 0, stdout: JSON.stringify({ machines: [{ name: "cloud", state }] }) });
+  const h = harness([response("connected"), response("connected"), response("unreachable")]);
+  delete h.view.refreshMachines;
+  h.view.machines = [];
+  let notifications = 0;
+  h.cx.notify = () => { notifications++; };
+  for (let i = 0; i < 3; i++) {
+    h.view.refreshMachines(h.cx);
+    await h.tasks.at(-1);
+    expect(notifications).toBe(i === 2 ? 2 : 1);
+  }
+  expect(h.view.machines[0].state).toBe("unreachable");
+});
 
 test("git grouping reads refs for normal, detached, unborn and bare worktrees", async () => {
   // Git answers with real paths, and the temp folder is behind a link on macOS (/var -> /private/var).
@@ -402,10 +429,12 @@ test("a lost write retries after settling even without an intermediate ordered r
     now.mockReturnValue(10999);
     h.rows();
     expect(h.moves).toEqual([]);
-    now.mockReturnValue(11000);
     let notified = false;
-    h.view.due = () => new Set();
-    h.view.checkNew({ notify() { notified = true; } });
+    h.cx.notify = () => { notified = true; };
+    h.view.scheduleFollowup(h.cx, h.snapshot);
+    expect(h.timers.at(-1)?.ms).toBe(1);
+    now.mockReturnValue(11000);
+    h.timers.at(-1)?.tick();
     expect(notified).toBe(true);
     h.rows();
     expect(h.moves).toEqual([{ id: "main", index: 1 }]);
@@ -478,6 +507,7 @@ function scrollHarness(spaces: Space[]) {
   Object.assign(h.view, { git: {}, checked: {}, unsure: new Set(), pending: new Set(), watching: new Map(), folded: new Set(), machines: [] });
   h.view.shown = new Set(spaces.map(s => s.id));
   h.view.born = {};
+  h.view.checkNew = () => {};
   return h;
 }
 const withHandle = (h: ReturnType<typeof harness>) => { h.view.scroll = { calls: [] as number[], scroll_to_item(i: number) { this.calls.push(i); } }; return h; };
@@ -486,21 +516,21 @@ const spaceList = (ids: string[], active: string, remote: string[] = []): Space[
 
 test("the active space is brought into view once, and left alone while it stays put", () => {
   const h = withHandle(scrollHarness(spaceList(["a", "b", "c", "d"], "c")));
-  h.view.render();
+  h.view.render(h.cx);
   expect(h.view.scroll.calls).toEqual([2]);
   expect(h.tracked).toEqual([h.view.scroll]); // the list is the area that handle scrolls
-  h.view.render();
-  h.view.render();
+  h.view.render(h.cx);
+  h.view.render(h.cx);
   expect(h.view.scroll.calls).toEqual([2]);
   h.snapshot.forEach(s => { s.active = s.id === "a"; });
-  h.view.render();
+  h.view.render(h.cx);
   expect(h.view.scroll.calls).toEqual([2, 0]);
 });
 
 test("the active space's place counts a remote machine's header and rows", () => {
   const ids = ["a", "b", "r1", "r2"];
   const h = withHandle(scrollHarness(spaceList(ids, "r2", ["r1", "r2"])));
-  h.view.render();
+  h.view.render(h.cx);
   // children: this computer's header, a, b, cloud's header, r1, r2
   expect(h.view.scroll.calls).toEqual([5]);
 });
@@ -508,14 +538,14 @@ test("the active space's place counts a remote machine's header and rows", () =>
 test("a folded machine's active space has no row to reveal", () => {
   const h = withHandle(scrollHarness(spaceList(["a", "r1"], "r1", ["r1"])));
   h.view.folded = new Set(["cloud"]);
-  h.view.render();
+  h.view.render(h.cx);
   expect(h.view.scroll.calls).toEqual([]);
 });
 
 test("the narrow rail reveals the same child", () => {
   const h = withHandle(scrollHarness(spaceList(["a", "b", "c"], "c")));
   h.env.layout = { id: "sidebar", size: { px: 100 } };
-  h.view.render();
+  h.view.render(h.cx);
   expect(h.view.scroll.calls).toEqual([2]);
 });
 
@@ -523,12 +553,12 @@ test("the list reveals the active space again when its own size changes, and onl
   const h = withHandle(scrollHarness(spaceList(["a", "b", "c", "d"], "d")));
   let notified = 0;
   h.cx.notify = () => { notified++; };
-  h.view.render();
+  h.view.render(h.cx);
   expect(h.view.scroll.calls).toEqual([3]);
   h.handlers.on_size_change({ width: 200, height: 60 }, h.cx);
   expect(h.view.scroll.calls).toEqual([3, 3]);
   expect(notified).toBe(1);
-  h.view.render();
+  h.view.render(h.cx);
   expect(h.view.scroll.calls).toEqual([3, 3]);
 });
 
