@@ -719,6 +719,19 @@ fn herdr_tabs_keep_window_controls_and_the_active_tab_in_narrow_windows(cx: &mut
 }
 
 #[gpui::test]
+fn herdr_working_chrome_has_a_tooltip_without_animation(cx: &mut TestAppContext) {
+    cx.update(herdr_shell::init);
+    let staged = Staged::new();
+    for entry in ["mods/sheet-tabs", "mods/sheet-pane"] {
+        let mut values = fixture(true, props(), updates("current", "current"));
+        values.insert("checking".into(), json!(true));
+        let tree = describe_with_values(cx, &staged, entry, values, None).unwrap();
+        assert!(tree.contains(":tooltip[Str(\"Working\")]"), "{entry}: {tree}");
+        assert!(!tree.contains(":spin"), "{entry}: {tree}");
+    }
+}
+
+#[gpui::test]
 fn herdr_tabs_clear_the_native_traffic_lights_on_a_rail(cx: &mut TestAppContext) {
     cx.update(herdr_shell::init);
     let staged = Staged::new();

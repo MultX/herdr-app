@@ -78,6 +78,89 @@ test("machine polling redraws only when the machine list changes", async () => {
   expect(h.view.machines[0].state).toBe("unreachable");
 });
 
+async function sheetSpaces(snapshot: Space[], replies: unknown[] = [], exec?: () => Promise<unknown>) {
+  const source = await readFile(new URL("../defaults/mods/sheet-side/spaces.js", import.meta.url), "utf8");
+  const tasks: Promise<unknown>[] = [];
+  const timers: { tick: () => void; repeat: boolean; cancelled: boolean }[] = [];
+  const labels: string[] = [];
+  let notifications = 0;
+  let now = 10000;
+  const register = (repeat: boolean) => (_ms: number, fn: (cx: unknown) => void) => {
+    const timer = { tick: () => { if (!timer.cancelled) fn(cx); }, repeat, cancelled: false };
+    timers.push(timer);
+    return { cancel() { timer.cancelled = true; } };
+  };
+  const cx = {
+    timer: { every: register(true), after: register(false) },
+    notify() { notifications++; },
+    spawn(fn: (cx: unknown) => Promise<unknown>) { tasks.push(fn(cx)); },
+  };
+  const element = new Proxy({}, {
+    get: (_, method) => (...args: unknown[]) => {
+      if (method === "when" && args[0] && typeof args[1] === "function") args[1](element);
+      if (method === "child" && typeof args[0] === "string") labels.push(args[0]);
+      return element;
+    },
+  });
+  const bindings = {
+    hc: async () => replies.shift() ?? { code: 0, stdout: "{}" },
+    exec, Date: { now: () => now },
+    localStorage: { getItem: () => null },
+    spaces: () => snapshot, panes: () => [], machines: () => [{ name: null, layout: "ready" }],
+    window: () => ({ active: true, visible: true }), checking: () => false,
+    div: () => element, h_flex: () => element, v_flex: () => element, svg: () => element,
+    shared: () => null, setShared: () => {}, layoutOptions: () => ({}),
+  };
+  const body = source.replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
+  const SpaceList = new Function(...Object.keys(bindings), `${body}; return SpaceList;`)(...Object.values(bindings));
+  const list = new SpaceList(cx, false);
+  return {
+    tasks, timers, notifications: () => notifications,
+    advance(ms: number) { now += ms; },
+    labels() {
+      labels.length = 0;
+      list.rows(new Proxy({}, { get: () => "#000000" }), false, snapshot, cx);
+      return [...labels];
+    },
+  };
+}
+
+test("sheet Spaces repaints when machine data arrives or changes, not for failed or identical listings", async () => {
+  const listed = (machines: unknown[]) => ({ code: 0, stdout: JSON.stringify({ machines }) });
+  const connected = { name: "cloud", state: "connected" };
+  const h = await sheetSpaces([], [
+    { code: 1 }, listed([]), listed([{ ...connected, temporary: true }]),
+    listed([connected]), listed([connected]), listed([{ ...connected, state: "unreachable" }]),
+  ]);
+  const tick = h.timers.find(t => t.repeat)!.tick;
+  for (const expected of [0, 1, 1, 2, 2, 3]) {
+    await h.tasks.at(-1);
+    expect(h.notifications()).toBe(expected);
+    if (expected !== 3) tick();
+  }
+  expect(h.labels()).toContain("unreachable");
+});
+
+test("sheet Spaces reveals a new space at its deadline even if git is still checking", async () => {
+  const snapshot: Space[] = [];
+  const scan = Promise.withResolvers<{ code: number; stdout: string; stderr: string }>();
+  const h = await sheetSpaces(snapshot, [], () => scan.promise);
+  await h.tasks.at(-1);
+  const notifications = h.notifications();
+  snapshot.push({ id: "new", name: "New space", folder: "/slow/repo" });
+  try {
+    expect(h.labels()).not.toContain("New space");
+    const deadline = h.timers.find(t => !t.repeat)!;
+    h.advance(1501);
+    deadline.tick();
+    expect(h.notifications()).toBe(notifications + 1);
+    expect(h.labels()).toContain("New space");
+  } finally {
+    scan.resolve({ code: 128, stdout: "", stderr: "not a git repository" });
+    await Promise.all(h.tasks);
+  }
+});
+
 test("git grouping reads refs for normal, detached, unborn and bare worktrees", async () => {
   // Git answers with real paths, and the temp folder is behind a link on macOS (/var -> /private/var).
   const root = realpathSync(mkdtempSync(join(tmpdir(), "herdr-spaces-")));

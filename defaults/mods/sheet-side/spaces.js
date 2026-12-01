@@ -129,32 +129,42 @@ export class SpaceList {
       for (const state of Object.values(this.reconnecting)) state.busy = false;
     } catch { this.reconnecting = {}; }
     try { this.folded = new Set(JSON.parse(localStorage.getItem("machines.folded") ?? "[]")); } catch { this.folded = new Set(); }
-    if (checking()) return;
+    this.checking = checking();
+    if (this.checking) return;
     this.refreshMachines(cx);
-    cx.timer.every(15000, cx => { if (window()?.visible) this.refreshMachines(cx); });
-    // Refresh only when the refs could have changed (see `due`).
-    cx.timer.every(250, cx => { if (window()?.visible) this.checkNew(cx); });
+    cx.timer.every(15000, cx => {
+      const w = window();
+      if (!w?.visible) return;
+      // The layout snapshot does not report login or connection details.
+      this.refreshMachines(cx);
+      if (w.active) this.checkNew(cx, true);
+    });
   }
 
   save(key, value) {
     if (this.persist) localStorage.setItem(key, JSON.stringify(value));
   }
 
-  checkNew(cx) {
-    const now = Date.now();
-    const sp = spaces(), ms = machines();
-    for (const s of sp) if (!this.shown.has(s.id)) this.born[s.id] ??= now;
-    const due = this.due(now, sp, panes(), ms);
-    if (due.size) this.refreshGit(due, cx);
-    if (sp.some((s) => !this.shown.has(s.id)) || this.orderingDue(now, ms)) cx.notify();
+  scheduleFollowup(cx, sp, ms) {
+    let at = Infinity;
+    for (const s of sp) if (!this.shown.has(s.id)) at = Math.min(at, this.born[s.id] + 1501);
+    if (this.orderingDue(Infinity, ms)) at = Math.min(at, this.ordering.at + 1000);
+    if (this.followupAt === at) return;
+    this.followup?.cancel();
+    this.followupAt = at;
+    this.followup = Number.isFinite(at) ? cx.timer.after(Math.max(1, at - Date.now()), cx => {
+      this.followup = null;
+      this.followupAt = undefined;
+      if (window()?.visible) cx.notify();
+    }) : null;
   }
 
   // Places whose git could have changed: new ones (a new space, a cd), where a
   // command or an agent's turn just ended (a checkout, a commit, edits), those on
   // a machine that is back, and repos in view whose fallback is due.
-  due(now, sp, ps, ms) {
+  checkNew(cx, active, sp = spaces(), ps = panes(), ms = machines(), { spaceByTab, locations } = spaceLocations(sp, ps)) {
+    const now = Date.now();
     // Moved there: what it knew of that place may be old.
-    const { spaceByTab, locations } = spaceLocations(sp, ps);
     const at = Object.fromEntries(sp.map((s, i) => [s.id, locations[i].key]));
     const placeByKey = new Map();
     for (const loc of locations) if (loc.cwd) placeByKey.set(loc.key, loc.machine);
@@ -169,7 +179,7 @@ export class SpaceList {
       this.watching.delete(repo);
       pending.cancel();
     }
-    const due = new Set([...keys].filter((k) => !(k in this.git)));
+    const due = new Set([...keys].filter(k => !(k in this.git) && !(k in this.checked)));
     for (const [id, k] of Object.entries(at)) if (this.at[id] && this.at[id] !== k && keys.has(k)) due.add(k);
     this.at = at;
     const busy = {};
@@ -186,13 +196,12 @@ export class SpaceList {
       if (ready && this.ready[m.name] === false) returned.add(m.name);
       this.ready[m.name] = ready;
     }
-    const active = window()?.active;
     for (const [key, machine] of placeByKey) {
       if (returned.has(machine)) due.add(key);
       if (active && (this.git[key] || this.unsure.has(key)) && !this.folded.has(machine)
         && now - (this.checked[key] ?? 0) > FALLBACK) due.add(key);
     }
-    return due;
+    if (due.size) this.refreshGit(due, cx);
   }
 
   // `key` and the other places in its repo (a commit there moves their ahead/behind).
@@ -201,16 +210,25 @@ export class SpaceList {
     return [key, ...(repo ? [...keys].filter((k) => this.git[k]?.repo === repo) : [])];
   }
 
-  refreshMachines(cx) {
+  refreshMachines(cx, reconnected = false) {
+    if (this.machineRefreshBusy) {
+      this.machineRefreshAgain ||= reconnected;
+      return;
+    }
+    this.machineRefreshBusy = true;
     cx.spawn(async cx => {
-      try {
-        const known = await coreMachines();
-        if (known) {
+      do {
+        this.machineRefreshAgain = false;
+        try {
+          const known = await coreMachines();
+          if (!known || this.machineRefreshAgain) continue;
+          if (this.machinesLoaded && JSON.stringify(known) === JSON.stringify(this.machines)) continue;
           this.machines = known;
           this.machinesLoaded = true;
-        }
-      } catch {}
-      cx.notify();
+          cx.notify();
+        } catch {}
+      } while (this.machineRefreshAgain);
+      this.machineRefreshBusy = false;
     });
   }
 
@@ -256,7 +274,7 @@ export class SpaceList {
         state.busy = false;
       }
       this.save("machines.reconnecting", this.reconnecting);
-      this.refreshMachines(cx);
+      this.refreshMachines(cx, true);
       cx.notify();
     });
   }
@@ -269,10 +287,13 @@ export class SpaceList {
     cx.spawn(async (cx) => {
       while (this.pending.size) {
         const keys = [...this.pending];
-        this.pending.clear();
         let next = 0;
         await Promise.all(Array.from({ length: Math.min(AT_ONCE, keys.length) }, async () => {
-          while (next < keys.length) await this.check(keys[next++], cx);
+          while (next < keys.length) {
+            const key = keys[next++];
+            this.pending.delete(key);
+            await this.check(key, cx);
+          }
         }));
       }
       this.refreshing = false;
@@ -350,8 +371,7 @@ export class SpaceList {
   }
 
   // Spaces in order, each worktree space moved under its main checkout's.
-  ordered(sp, ms) {
-    const { locations } = spaceLocations(sp, panes());
+  ordered(sp, ms, locations) {
     const now = Date.now();
     const list = sp.map((w, i) => {
       const key = locations[i].key;
@@ -399,8 +419,8 @@ export class SpaceList {
   }
 
   // The rows, under a header per machine once one isn't this computer.
-  grouped(t, collapsed, sp, ms, colors) {
-    const rows = this.ordered(sp, ms);
+  grouped(t, collapsed, sp, ms, colors, locations) {
+    const rows = this.ordered(sp, ms, locations);
     const fromIndex = this.pressed === null ? -1 : sp.findIndex(s => s.id === this.pressed);
     const draw = r => {
       const fill = markFill(t, colors[r.w.id]);
@@ -594,8 +614,11 @@ export class SpaceList {
       .child(div().absolute().right(2).text_size(10).text_color(tone(t, w.status)).child(glyph(w.status))));
   }
 
-  rows(t, collapsed, sp) {
-    const ms = machines();
+  rows(t, collapsed, sp, cx) {
+    const ms = machines(), ps = panes();
+    const index = spaceLocations(sp, ps);
+    const w = !this.checking && window();
+    if (w?.visible) this.checkNew(cx, w.active, sp, ps, ms, index);
     const colors = { ...(shared("space.colors") ?? {}) };
     let changed = false;
     // Absent spaces can be on a machine whose layout has not loaded yet.
@@ -619,6 +642,8 @@ export class SpaceList {
       changed = true;
     }
     if (changed) setShared("space.colors", colors);
-    return this.grouped(t, collapsed, sp, ms, colors);
+    const rows = this.grouped(t, collapsed, sp, ms, colors, index.locations);
+    if (w?.visible) this.scheduleFollowup(cx, sp, ms);
+    return rows;
   }
 }

@@ -3,6 +3,8 @@ import { readFile } from "node:fs/promises";
 
 const source = (await readFile(new URL("../defaults/mods/agents/main.js", import.meta.url), "utf8"))
   .replace(/^import .*;\n/gm, "").replace("export default class Agents", "class Agents");
+const sheetSource = (await readFile(new URL("../defaults/mods/sheet-side/agents.js", import.meta.url), "utf8"))
+  .replace(/^import .*;\n/gm, "").replace(/^export /gm, "");
 
 function harness(pins: string[], globals: Record<string, unknown> = {}) {
   const data = new Map([["pins", JSON.stringify(pins)]]);
@@ -96,16 +98,30 @@ test("tab labels prefer the first agent, then focused terminal, then first termi
   ]);
 });
 
+type RenderChild = RenderNode | string | null | undefined;
+type RenderNode = {
+  id: string;
+  children: RenderChild[];
+  accessibilityLabel?: string;
+  tooltip?: string;
+  animated?: boolean;
+  click?: () => void;
+  bg?: string;
+};
+
 // Lightweight element descriptions: execute conditional builders and retain text,
 // without running input callbacks or pretending to exercise native GPUI layout.
 function element() {
-  const node = { id: "", children: [] as any[] };
+  const node: RenderNode = { id: "", children: [] };
   const el: any = new Proxy(node, { get: (_, method) => {
     if (method === "node") return node;
     return (...args: any[]) => {
       if (method === "id") node.id = args[0];
-      if (method === "on_click") (node as any).click = args[0];
-      if (method === "bg") (node as any).bg = args[0];
+      if (method === "accessibility_label") node.accessibilityLabel = args[0];
+      if (method === "tooltip") node.tooltip = args[0];
+      if (method === "spin") node.animated = true;
+      if (method === "on_click") node.click = args[0];
+      if (method === "bg") node.bg = args[0];
       if (method === "child") node.children.push(args[0]?.node ?? args[0]);
       if (method === "children") node.children.push(...args[0].map((child: any) => child?.node ?? child));
       if (method === "when" && args[0]) args[1](el);
@@ -199,6 +215,58 @@ for (const sort of ["priority", "grouped"]) test(`${sort}: an omp session name p
   expect(labels()).toEqual(["Fix login", "/srv/worktree"]);
   pane.title = "π worktree"; // omp uses the directory basename before the session has a name
   expect(labels()).toEqual(["Untitled session · Tab 1", "/srv/worktree"]);
+});
+
+for (const sort of ["priority", "grouped"]) test(`sheet Agents (${sort}): session and folder remain available in the list and rail`, () => {
+  const program = { name: "omp", key: "omp", agent: true };
+  const a = { address: "t1", pane: "p1", tab: "tab", tab_index: 2, space: "s1", space_name: "Project", program, status: "working", seq: 1, pane_name: "" };
+  const pane = { pane: a.pane, tab: a.tab, terminal: a.address, program, title: "π > Fix login", cwd: "/srv/worktree" };
+  const k = { address: "t2", parent: a.address, name: "Reviewer", cwd: "/srv/review", status: "working", state: "live" };
+  const actions: unknown[] = [];
+  const bindings = {
+    agents: () => [a], terminals: () => [k], panes: () => [pane], focused: () => null,
+    spaces: () => [{ id: a.space, folder: "/srv/project", tabs: [{ id: a.tab, name: "2", named: false }] }],
+    shared: () => sort, setAgentOrder() {}, layoutOptions: () => ({}),
+    run: (...args: unknown[]) => actions.push(args), localStorage: { getItem: () => null },
+    div: element, v_flex: element, h_flex: element, svg: element, image: element,
+  };
+  const AgentList: new (cx: object, persist: boolean) => {
+    rows(theme: { working: string }, rail: boolean): { node: RenderNode }[];
+  } = new Function(...Object.keys(bindings), `${sheetSource}; return AgentList;`)(...Object.values(bindings));
+  const list = new AgentList({}, false);
+  const descend = (node: RenderChild): RenderNode[] => {
+    if (!node || typeof node === "string") return [];
+    return [node, ...node.children.flatMap(descend)];
+  };
+  const row = (rail: boolean, id = "agent-t1") => {
+    const rendered = list.rows({ working: "#0ff" }, rail).flatMap(el => descend(el.node)).find(node => node.id === id);
+    if (!rendered) throw new Error(`Missing row ${id}`);
+    return rendered;
+  };
+
+  const named = row(false);
+  expect(textOf(named)).toMatch(/Fix login\s+\/srv\/worktree/);
+  expect(descend(named).find(node => node.tooltip === "Working")?.bg).toBe("#0ff");
+  expect(descend(named).some(node => node?.animated)).toBe(false);
+
+  const compact = row(true);
+  expect(textOf(compact)).not.toContain("Fix login");
+  expect(compact.tooltip).toContain("Fix login · /srv/worktree");
+  expect(compact.accessibilityLabel).toContain("Fix login · /srv/worktree");
+  expect(descend(compact).some(node => node?.animated)).toBe(false);
+  compact.click?.();
+  const helper = row(false, "helper-t1-t2");
+  expect(textOf(helper)).toMatch(/Reviewer\s+\/srv\/review/);
+  helper.click?.();
+  expect(actions).toEqual([["pane.focus", { pane: "p1" }], ["terminal.peek", { terminal: "t2" }]]);
+
+  for (const title of ["", "π worktree", "π /srv/worktree", "π t1", "π omp"]) {
+    pane.title = title;
+    expect(textOf(row(false))).toMatch(/Untitled session · Tab 2\s+\/srv\/worktree/);
+  }
+  a.pane_name = "Release audit";
+  pane.cwd = "";
+  expect(textOf(row(false))).toMatch(/Release audit\s+\/srv\/project/);
 });
 
 for (const sort of ["priority", "grouped"]) for (const named of [false, true]) test(`${sort}: agents sharing a ${named ? "named" : "numbered"} tab keep their own titles`, () => {
